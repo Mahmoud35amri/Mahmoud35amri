@@ -20,8 +20,8 @@ jobs:
         with:
           github_user_name: Mahmoud35amri
           outputs: |
-            dist/github-contribution-grid-snake.svg
-            dist/github-contribution-grid-snake-dark.svg?palette=github-dark
+            dist/snake-blueprint-dark.svg?color_snake=#ffb547&color_dots=#0f2135,#1d4a73,#2f73ad,#5ea4e0,#a9d4ff
+            dist/snake-blueprint-light.svg?color_snake=#e08a00&color_dots=#e8eef5,#b6cde6,#7aa6d4,#3f78b5,#0f3f73
 
       - name: Push generated files to the output branch
         uses: crazy-max/ghaction-github-pages@v4
