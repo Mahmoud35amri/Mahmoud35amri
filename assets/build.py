@@ -12,7 +12,6 @@ build instead of the page, and each SVG is parsed back as XML before it is writt
 from __future__ import annotations
 
 import base64
-import math
 from functools import cache
 from io import BytesIO
 from pathlib import Path
@@ -22,7 +21,7 @@ import xml.etree.ElementTree as ET
 from fontTools import subset
 from fontTools.ttLib import TTFont
 from fontTools.varLib import instancer
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
@@ -50,7 +49,7 @@ STYLES = {
     "serif": ("Newsreader.woff2", {"wght": 400}),
 }
 
-EMAIL = "amrimahmoud35@gmail.com"
+EMAIL = "mahmoud.amri@enicar.ucar.tn"
 GH = "https://github.com/Mahmoud35amri"
 SITE = "https://www.mahmoudamri.me/"
 
@@ -152,7 +151,7 @@ STACK = [
 @cache
 def _ttf(key: str) -> bytes:
     file, axes = STYLES[key]
-    font = TTFont(SRC / "fonts" / file)
+    font = TTFont(SRC / "fonts" / file, recalcTimestamp=False)
     if axes:
         font = instancer.instantiateVariableFont(font, axes)
     font.flavor = None
@@ -163,7 +162,7 @@ def _ttf(key: str) -> bytes:
 
 @cache
 def _metrics(key: str) -> tuple[dict[int, str], object, int]:
-    font = TTFont(BytesIO(_ttf(key)))
+    font = TTFont(BytesIO(_ttf(key)), recalcTimestamp=False)  # same bytes every build, so diffs stay clean
     return font.getBestCmap(), font["hmtx"], font["head"].unitsPerEm
 
 
@@ -175,7 +174,7 @@ def width(key: str, s: str, size: float, ls: float = 0.0) -> float:
 
 
 def font_face(key: str, chars: set[str]) -> str:
-    font = TTFont(BytesIO(_ttf(key)))
+    font = TTFont(BytesIO(_ttf(key)), recalcTimestamp=False)  # same bytes every build, so diffs stay clean
     opts = subset.Options()
     opts.flavor = "woff2"
     opts.layout_features = []  # no kerning or ligatures, so rendered widths equal measured ones
@@ -215,26 +214,15 @@ def picture(name: str, w: float, h: float, quality: int = 74) -> str:
     return data_uri(ImageOps.fit(img, (round(w * 2), round(h * 2)), Image.LANCZOS), quality=quality, method=6)
 
 
-def dot_portrait(w: int = 542, h: int = 471, step: int = 4, dot: float = 3.5, scale: int = 2) -> str:
-    """The hero card's dot-field portrait (PortraitParticles.tsx) frozen, at twice its pitch so the
-    grid still reads at README size."""
+def print_portrait(w: int = 542, h: int = 471, scale: int = 3) -> str:
+    """The hero card's portrait with the site's print curve and 32 grey levels (PortraitParticles.tsx),
+    minus the dot grid: GitHub scales the header to the window, and a 2-unit grid resampled at
+    arbitrary widths turns to moiré, while a coarser one blurs the face."""
     src = Image.open(SRC / "cutout.webp").convert("RGBA").crop((0, 100, 740, 743))
-    cols, rows = math.ceil(w / step), math.ceil(h / step)
-    px = src.resize((cols, rows), Image.LANCZOS).load()
-    out = Image.new("LA", (w * scale, h * scale), (0, 0))
-    draw = ImageDraw.Draw(out)
-    d = round(dot * scale)
-    for r in range(rows):
-        for c in range(cols):
-            red, green, blue, alpha = px[c, r]
-            if alpha < 128:
-                continue
-            lum = 0.299 * red + 0.587 * green + 0.114 * blue
-            v = min(255, max(0, (lum - 128) * 1.6 + 100))  # the site's steep print curve
-            v = round(round(v / 255 * 31) / 31 * 255)  # its 32 grey levels
-            x0, y0 = round((c * step + (step - dot) / 2) * scale), round((r * step + (step - dot) / 2) * scale)
-            draw.rectangle([x0, y0, x0 + d - 1, y0 + d - 1], fill=(v, 255))
-    return data_uri(out, lossless=True, method=6)
+    src = src.resize((w * scale, h * scale), Image.LANCZOS)
+    lum = src.convert("L").point(lambda v: round(round(min(255, max(0, (v - 128) * 1.6 + 100)) / 255 * 31) / 31 * 255))
+    alpha = src.getchannel("A").point(lambda v: 255 if v >= 128 else 0)
+    return data_uri(Image.merge("LA", (lum, alpha)), quality=82, method=6)
 
 
 # ---------------------------------------------------------------- svg
@@ -327,7 +315,7 @@ def header() -> tuple[str, str]:
 
     surname(C["ink"], "bulk")
     s.add(f'<g transform="{card}"><rect width="542" height="535.4" fill="{C["card"]}"/>'
-          f'<image x="0" y="64.5" width="542" height="471" href="{dot_portrait()}"/></g>')
+          f'<image x="0" y="64.5" width="542" height="471" href="{print_portrait()}"/></g>')
     s.add('<g clip-path="url(#card)">')  # the letters' outline, passing behind the card
     surname(C["outline"], "ring")
     s.add("</g>")
@@ -360,7 +348,8 @@ def contact(label: str, value: str) -> str:
     s = Svg(W, H, f"{label}: {value}")
     s.add(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="31.5" fill="{C["ink"]}"{EDGE}/>')
     s.text(28, 27, label.upper(), "semi", 10, "#9a9a96", ls=2)
-    s.text(28, 47, value, "semi", 15, C["white"], maxw=W - 28 - 64)
+    maxw = W - 28 - 64
+    s.text(28, 47, value, "semi", min(15, 15 * maxw / width("semi", value, 15)), C["white"], maxw=maxw + .01)
     s.add(f'<circle cx="{W - 34}" cy="32" r="20" fill="{C["grey"]}"/>' + arrow(W - 40, 26, 12, C["ink"], 1.8))
     return s.render()
 

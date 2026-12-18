@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://www.mahmoudamri.me/"><img src="assets/contact-portfolio.svg" width="32%" alt="Portfolio: mahmoudamri.me"/></a>
 <a href="https://www.linkedin.com/in/mahmoud-amri-273065263"><img src="assets/contact-linkedin.svg" width="32%" alt="LinkedIn: in/mahmoud-amri"/></a>
-<a href="mailto:amrimahmoud35@gmail.com"><img src="assets/contact-email.svg" width="32%" alt="Email: amrimahmoud35@gmail.com"/></a>
+<a href="mailto:mahmoud.amri@enicar.ucar.tn"><img src="assets/contact-email.svg" width="32%" alt="Email: mahmoud.amri@enicar.ucar.tn"/></a>
 </p>
 
 <p align="center">
@@ -35,7 +35,7 @@
 <p align="center"><sub>MORE WORK → <a href="https://github.com/Mahmoud35amri/spendly-devops">Spendly DevOps</a> · <a href="https://github.com/Mahmoud35amri/teriak-planner">Teriak Planner</a> · <a href="https://carthabot-dashboard.vercel.app">Carthabot Dashboard</a> · <a href="https://github.com/Mahmoud35amri/Small-ERP-System">Mini-ERP</a> · <a href="https://github.com/Mahmoud35amri/GOLivraison">GOLivraison</a> · <a href="https://github.com/Mahmoud35amri/nj-pieces-automobile-erp">NJ Pièces ERP</a> · <a href="https://github.com/Mahmoud35amri/Rely">Rely</a></sub></p>
 
 <p align="center">
-<img src="assets/experience.svg" width="100%" alt="Experience. Jul 2025: Tunisie Télécom — software developer intern. Internal business-process app in React/TypeScript + Node.js, spec through deployment. Apr 2026: LeanX 1.0 hackathon — Teriak production planner. Job-shop scheduler with a genetic algorithm and interactive Gantt chart, in 24 h. Jul 2026: Fab619 — software developer intern. Offline G41/G42/G40 cutter-radius and tool-wear compensation in C#/.NET (ioSender). Nov 2026: TechX hackathon + NVIDIA Deep Learning Institute. Built Trustiny. Certified in agentic AI with LLMs and generative diffusion models. Feb 2027: PFE graduation internship — open slot. 4–6 months, full-time, on-site or remote. amrimahmoud35@gmail.com"/>
+<img src="assets/experience.svg" width="100%" alt="Experience. Jul 2025: Tunisie Télécom — software developer intern. Internal business-process app in React/TypeScript + Node.js, spec through deployment. Apr 2026: LeanX 1.0 hackathon — Teriak production planner. Job-shop scheduler with a genetic algorithm and interactive Gantt chart, in 24 h. Jul 2026: Fab619 — software developer intern. Offline G41/G42/G40 cutter-radius and tool-wear compensation in C#/.NET (ioSender). Nov 2026: TechX hackathon + NVIDIA Deep Learning Institute. Built Trustiny. Certified in agentic AI with LLMs and generative diffusion models. Feb 2027: PFE graduation internship — open slot. 4–6 months, full-time, on-site or remote. mahmoud.amri@enicar.ucar.tn"/>
 </p>
 
 <p align="center"><sub>VERIFY CERTIFICATES → <a href="https://learn.nvidia.com/certificates?id=uvHvuWN3RLiSpmMwJ3WhZQ">Agentic AI with LLMs</a> · <a href="https://learn.nvidia.com/certificates?id=86xvEwjEQaePQk9BRflr9A">Generative AI with Diffusion Models</a></sub></p>
