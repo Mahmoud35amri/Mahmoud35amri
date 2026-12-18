@@ -1,99 +1,134 @@
 #!/usr/bin/env python3
 """Builds README.md and every SVG panel in assets/ from the data below.
 
-Run from anywhere:  python assets/build.py
-Each text call checks its estimated width and each SVG is parsed back as XML,
-so a line that would overflow its panel fails the build instead of the page.
+The look follows mahmoudamri.me: a grey poster with the surname tilted across it, a black reel
+for the work, paper for everything after. GitHub shows each SVG as an <img>, which loads nothing
+external, so the fonts (subset to the glyphs each file uses) and pictures are embedded as data URIs.
+
+Run from anywhere:  python assets/build.py      (needs fonttools, brotli and Pillow)
+Text is measured with the real font metrics, so a line that would overflow its panel fails the
+build instead of the page, and each SVG is parsed back as XML before it is written.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import base64
+import math
+from functools import cache
+from io import BytesIO
 from pathlib import Path
-from textwrap import wrap
 from xml.sax.saxutils import escape, quoteattr
 import xml.etree.ElementTree as ET
 
+from fontTools import subset
+from fontTools.ttLib import TTFont
+from fontTools.varLib import instancer
+from PIL import Image, ImageDraw, ImageOps
+
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "assets"
+SRC = ASSETS / "src"
 RAW = "https://raw.githubusercontent.com/Mahmoud35amri/Mahmoud35amri/output"
 
-MONO = "ui-monospace,'SF Mono','Cascadia Mono','JetBrains Mono',Menlo,Consolas,'Liberation Mono',monospace"
-# shortcut: assumes a 0.62em monospace advance (system monospace fonts sit at 0.55-0.60); embed a font if exact fit matters
-CHAR_W = 0.62
+# Tokens from the portfolio's app/globals.css.
 C = {
-    "bg": "#0a1628", "grid": "#0f2135", "grid2": "#14304d", "line": "#36628c",
-    "ink": "#e2ecf6", "soft": "#a7bdd3", "dim": "#6d89a6", "amber": "#ffb547", "green": "#4ade80",
+    "grey": "#d1d1d1", "card": "#b1b1b1", "ink": "#090909", "ink2": "#383838", "paper": "#f3f2ef",
+    "paper2": "#e6e6e6", "rule": "#b8b8b4", "muted": "#777772", "soft": "#5a5a5a", "black": "#0a0a0a",
+    "outline": "#6c6c68", "white": "#ffffff",
 }
-REV = "2026.12"
+EDGE = ' stroke="#ffffff" stroke-opacity=".12"'  # only shows on GitHub's dark theme, where black panels would melt in
+# key: (file in assets/src/fonts, the variable-font instance to cut)
+STYLES = {
+    "wide": ("Archivo.woff2", {"wght": 900, "wdth": 125}),
+    "heavy": ("Archivo.woff2", {"wght": 900, "wdth": 100}),
+    "title": ("Archivo.woff2", {"wght": 800, "wdth": 100}),
+    "light": ("Inter.woff2", {"wght": 300}),
+    "body": ("Inter.woff2", {"wght": 400}),
+    "medium": ("Inter.woff2", {"wght": 500}),
+    "semi": ("Inter.woff2", {"wght": 600}),
+    "bold": ("Inter.woff2", {"wght": 700}),
+    "anton": ("Anton.woff2", None),
+    "serif": ("Newsreader.woff2", {"wght": 400}),
+}
+
 EMAIL = "amrimahmoud35@gmail.com"
 GH = "https://github.com/Mahmoud35amri"
+SITE = "https://www.mahmoudamri.me/"
 
 # ---------------------------------------------------------------- content
 CONTACTS = [
-    ("portfolio", "PORTFOLIO", "mahmoudamri.me", "https://www.mahmoudamri.me/"),
-    ("linkedin", "LINKEDIN", "in/mahmoud-amri", "https://www.linkedin.com/in/mahmoud-amri-273065263"),
-    ("email", "EMAIL", EMAIL, f"mailto:{EMAIL}"),
+    ("portfolio", "Portfolio", "mahmoudamri.me", SITE),
+    ("linkedin", "LinkedIn", "in/mahmoud-amri", "https://www.linkedin.com/in/mahmoud-amri-273065263"),
+    ("email", "Email", EMAIL, f"mailto:{EMAIL}"),
 ]
 
+# The site's about manifesto. Per line: indent (0-2 steps, or "right") and its parts, where a str
+# is set light, ("b", str) bold and ("img", file) is a picture set into the line.
+MANIFESTO = [
+    (0, ["I build systems", ("img", "portrait.jpg")]),
+    (1, ["where ", ("b", "the algorithm")]),
+    (2, [("img", "trustiny.webp"), ("b", "is the hard part.")]),
+    (0, [("b", "Agents"), " that check"]),
+    (0, ["each other, ", ("b", "pipelines"), ("img", "enigov.webp")]),
+    ("right", ["that hold, and products"]),
+    ("right", [("b", "that ship.")]),
+]
+SIGNOFF = ["Applied AI and full-stack systems,", "built to last past the demo."]
+
+# The portfolio's six featured projects, in its order.
 PROJECTS = [
     dict(slug="trustiny", title="Trustiny", kicker="Multi-agent fintech",
          meta="TechX hackathon · Nov 2026 · team of 3",
          desc="Six LLM agents confirm COD orders, push buyers to prepaid and block fake orders. "
               "No money moves without two agents and the shop owner.",
-         stack="Next.js · Gemini · Groq · Cloudflare Workers",
-         url="https://jasmine-lab.amrimahmoud35.workers.dev", live=True),
+         stack=["Next.js", "Gemini", "Groq", "Cloudflare"], url="https://trustiny.vercel.app", live=True),
+    dict(slug="iastam", title="IASTAM", kicker="Onboard satellite decisions",
+         meta="Sentinel-2A orbit · CNES ground station",
+         desc="Every 30 s a satellite picks, per data item: process, store, send or drop. Lagrangian "
+              "pricing beats the best baseline by 2–20 % in 5 of 6 scenarios.",
+         stack=["Python", "Optimisation", "SGP4"], url=f"{GH}/iastam-process-or-transmit", live=False),
+    dict(slug="influboost", title="InfluBoost", kicker="Creator scoring for the Maghreb",
+         meta="Out of the Brief 2026",
+         desc="Four chained engines tell a brand which creators are worth paying. Comments in Darija, "
+              "Arabizi, French and MSA each go to their own model.",
+         stack=["Python", "Transformers", "FastAPI"], url=f"{GH}/influboost", live=False),
+    dict(slug="smarthealth", title="Smart Health", kicker="Connected hospital",
+         meta="SOAP · REST · GraphQL · gRPC",
+         desc="Four services on four protocols plus an AI clinical assistant behind one API gateway, "
+              "traced end to end. Clinical rules take over when the model is down.",
+         stack=["Node.js", "PostgreSQL", "OpenTelemetry", "k8s"], url="https://health.mahmoudamri.me", live=True),
+    dict(slug="enigov", title="EniGov", kicker="Student governance",
+         meta="In production at ENICarthage · team project",
+         desc="Delegates publish announcements, polls and decisions; students file complaints and vote. "
+              "Designed and built as a team, live at enigov.tn.",
+         stack=["JavaScript", "Java", "Docker"], url="https://enigov.tn", live=True),
     dict(slug="ekri", title="ekri.app", kicker="P2P rental marketplace",
          meta="Live in Grand Tunis",
          desc="Rent tools and construction equipment from people nearby. WhatsApp sign-in, images on "
               "Cloudflare R2, Prisma and Supabase behind it.",
-         stack="Next.js 16 · Prisma · Supabase · R2",
-         url="https://www.ekri.app", live=True),
-    dict(slug="enigov", title="EniGov", kicker="Student governance",
-         meta="In production at ENICarthage · team project",
-         desc="Student governance platform designed and built as a team, deployed in production for "
-              "ENICarthage at enigov.tn.",
-         stack="JavaScript · Java · Docker",
-         url="https://enigov.tn", live=True),
-    dict(slug="spendly", title="Spendly DevOps", kicker="Delivery pipeline",
-         meta="Running on k3s · spendly.mahmoudamri.me",
-         desc="Expense tracker shipped through a full pipeline: CI/CD, Kubernetes, Prometheus, "
-              "Grafana, OpenTelemetry, CodeQL and OWASP ZAP.",
-         stack="Node.js · Docker · Kubernetes · Actions",
-         url=f"{GH}/spendly-devops", live=False),
-    dict(slug="smart-health", title="Smart Healthcare", kicker="Service-oriented platform",
-         meta="SOC course project · health.mahmoudamri.me",
-         desc="SOAP, REST, GraphQL and gRPC microservices plus an AI clinical assistant behind one "
-              "API gateway, traced end to end.",
-         stack="Node.js · PostgreSQL · OpenTelemetry · k8s",
-         url="https://health.mahmoudamri.me", live=True),
-    dict(slug="teriak", title="Teriak Planner", kicker="Job-shop scheduling",
-         meta="LeanX 1.0 hackathon · built in 24 h",
-         desc="Production load planner solved with a genetic algorithm, with an interactive Gantt "
-              "chart and Excel import/export.",
-         stack="Next.js · Prisma · SQLite",
-         url=f"{GH}/teriak-planner", live=False),
+         stack=["Next.js 16", "Prisma", "Supabase", "R2"], url="https://www.ekri.app", live=True),
 ]
 
 MORE = [
-    ("InfluBoost", f"{GH}/influboost"),
+    ("Spendly DevOps", f"{GH}/spendly-devops"),
+    ("Teriak Planner", f"{GH}/teriak-planner"),
+    ("Carthabot Dashboard", "https://carthabot-dashboard.vercel.app"),
+    ("Mini-ERP", f"{GH}/Small-ERP-System"),
     ("GOLivraison", f"{GH}/GOLivraison"),
     ("NJ Pièces ERP", f"{GH}/nj-pieces-automobile-erp"),
-    ("Carthabot Dashboard", "https://carthabot-dashboard.vercel.app"),
     ("Rely", f"{GH}/Rely"),
-    ("IASTAM decision engine", f"{GH}/iastam-process-or-transmit"),
 ]
 
-# (rev, date, headline, detail) — the last row is the open slot
-REVISIONS = [
-    ("A", "JUL 2025", "Tunisie Télécom — software developer intern",
+# (date, headline, detail) — the last row is the open slot
+EXPERIENCE = [
+    ("JUL 2025", "Tunisie Télécom — software developer intern",
      "Internal business-process app in React/TypeScript + Node.js, spec through deployment."),
-    ("B", "APR 2026", "LeanX 1.0 hackathon — Teriak production planner",
+    ("APR 2026", "LeanX 1.0 hackathon — Teriak production planner",
      "Job-shop scheduler with a genetic algorithm and interactive Gantt chart, in 24 h."),
-    ("C", "JUL 2026", "Fab619 — software developer intern",
+    ("JUL 2026", "Fab619 — software developer intern",
      "Offline G41/G42/G40 cutter-radius and tool-wear compensation in C#/.NET (ioSender)."),
-    ("D", "NOV 2026", "TechX hackathon + NVIDIA Deep Learning Institute",
+    ("NOV 2026", "TechX hackathon + NVIDIA Deep Learning Institute",
      "Built Trustiny. Certified in agentic AI with LLMs and generative diffusion models."),
-    ("E", "FEB 2027", "PFE graduation internship — open slot",
+    ("FEB 2027", "PFE graduation internship — open slot",
      f"4–6 months, full-time, on-site or remote. {EMAIL}"),
 ]
 
@@ -102,259 +137,419 @@ CERTS = [
     ("Generative AI with Diffusion Models", "https://learn.nvidia.com/certificates?id=86xvEwjEQaePQk9BRflr9A"),
 ]
 
-BOM = [
-    ("LANGUAGES", "Python · TypeScript · Java · C#/.NET · SQL"),
-    ("WEB", "Next.js · React · Angular · Node.js · Spring Boot · Tailwind"),
-    ("MOBILE", "Android · Retrofit · Firebase Cloud Messaging"),
-    ("AI / ML", "PyTorch · TensorFlow · CUDA · Gemini · Groq · multi-agent LLMs"),
-    ("DATA", "PostgreSQL · Oracle · MySQL · SQLite · MongoDB · Supabase · Prisma"),
-    ("INFRA", "Docker · Kubernetes · GitHub Actions · Prometheus · Grafana · OTel"),
-    ("HOSTING", "Vercel · Cloudflare Workers + R2 · k3s on Oracle Cloud · Apache TLS"),
+STACK = [
+    ("Languages", "Python · TypeScript · Java · C#/.NET · SQL"),
+    ("Web", "Next.js · React · Angular · Node.js · Spring Boot · Tailwind"),
+    ("Mobile", "Android · Retrofit · Firebase Cloud Messaging"),
+    ("AI / ML", "PyTorch · TensorFlow · CUDA · Gemini · Groq · Multi-agent LLMs"),
+    ("Data", "PostgreSQL · Oracle · MySQL · SQLite · MongoDB · Supabase · Prisma"),
+    ("Infra", "Docker · Kubernetes · GitHub Actions · Prometheus · Grafana · OTel"),
+    ("Hosting", "Vercel · Cloudflare Workers + R2 · k3s on Oracle Cloud · Apache TLS"),
 ]
 
 
-# ---------------------------------------------------------------- primitives
-def t(x: float, y: float, s: str, size: float, fill: str, weight: int = 400, anchor: str = "start",
-      ls: float = 0.0, maxw: float | None = None, cls: str = "", rot: float | None = None) -> str:
-    if maxw is not None:
-        need = len(s) * (CHAR_W * size + ls)
-        assert need <= maxw, f"text overflows ({need:.0f} > {maxw:.0f}): {s!r}"
-    extra = (f' class="{cls}"' if cls else "") + (f' transform="rotate({rot} {x} {y})"' if rot else "")
-    return (f'<text x="{x:g}" y="{y:g}" font-size="{size}" fill="{fill}" font-weight="{weight}" '
-            f'text-anchor="{anchor}" letter-spacing="{ls}"{extra}>{escape(s)}</text>')
+# ---------------------------------------------------------------- fonts
+@cache
+def _ttf(key: str) -> bytes:
+    file, axes = STYLES[key]
+    font = TTFont(SRC / "fonts" / file)
+    if axes:
+        font = instancer.instantiateVariableFont(font, axes)
+    font.flavor = None
+    buf = BytesIO()
+    font.save(buf)
+    return buf.getvalue()
 
 
-def svg(w: int, h: int, label: str, body: str, css: str = "") -> str:
-    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
-            f'role="img" aria-label={quoteattr(label)}><title>{escape(label)}</title>'
-            f'<style>text{{font-family:{MONO}}}{css}</style>{body}</svg>\n')
+@cache
+def _metrics(key: str) -> tuple[dict[int, str], object, int]:
+    font = TTFont(BytesIO(_ttf(key)))
+    return font.getBestCmap(), font["hmtx"], font["head"].unitsPerEm
 
 
-def grid(x: float, y: float, w: float, h: float) -> str:
-    return ('<defs><pattern id="g1" width="20" height="20" patternUnits="userSpaceOnUse">'
-            f'<path d="M20 0H0V20" fill="none" stroke="{C["grid"]}"/></pattern>'
-            '<pattern id="g2" width="100" height="100" patternUnits="userSpaceOnUse">'
-            '<rect width="100" height="100" fill="url(#g1)"/>'
-            f'<path d="M100 0H0V100" fill="none" stroke="{C["grid2"]}"/></pattern></defs>'
-            f'<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="url(#g2)"/>')
+def width(key: str, s: str, size: float, ls: float = 0.0) -> float:
+    cmap, hmtx, upm = _metrics(key)
+    missing = sorted({c for c in s if ord(c) not in cmap})
+    assert not missing, f"{key} has no glyph for {missing!r} in {s!r}"
+    return sum(hmtx[cmap[ord(c)]][0] for c in s) * size / upm + ls * len(s)
 
 
-def corners(x0: float, y0: float, x1: float, y1: float, n: int = 10) -> str:
-    d = (f"M{x0} {y0 + n}V{y0}H{x0 + n}M{x1 - n} {y0}H{x1}V{y0 + n}"
-         f"M{x1} {y1 - n}V{y1}H{x1 - n}M{x0 + n} {y1}H{x0}V{y1 - n}")
-    return f'<path d="{d}" fill="none" stroke="{C["amber"]}" stroke-width="2"/>'
+def font_face(key: str, chars: set[str]) -> str:
+    font = TTFont(BytesIO(_ttf(key)))
+    opts = subset.Options()
+    opts.flavor = "woff2"
+    opts.layout_features = []  # no kerning or ligatures, so rendered widths equal measured ones
+    opts.drop_tables += ["kern"]
+    opts.hinting = False
+    opts.name_IDs = [0, 1, 2, 3, 4, 5, 6, 13, 14]  # keeps the copyright and OFL licence records
+    sub = subset.Subsetter(opts)
+    sub.populate(text="".join(sorted(chars)))
+    sub.subset(font)
+    buf = BytesIO()
+    font.flavor = "woff2"
+    font.save(buf)
+    data = base64.b64encode(buf.getvalue()).decode()
+    return f"@font-face{{font-family:'ma-{key}';src:url(data:font/woff2;base64,{data}) format('woff2')}}"
 
 
-def panel(w: int, h: int, m: int = 12) -> str:
-    return (f'<rect width="{w}" height="{h}" rx="14" fill="{C["bg"]}"/>' + grid(m, m, w - 2 * m, h - 2 * m)
-            + f'<rect x="{m}" y="{m}" width="{w - 2 * m}" height="{h - 2 * m}" rx="4" fill="none" '
-              f'stroke="{C["line"]}" stroke-opacity=".7"/>' + corners(m, m, w - m, h - m))
+def wrap(s: str, key: str, size: float, maxw: float) -> list[str]:
+    lines: list[str] = []
+    for word in s.split():
+        if lines and width(key, f"{lines[-1]} {word}", size) <= maxw:
+            lines[-1] += f" {word}"
+        else:
+            lines.append(word)
+    return lines
 
 
-def heading(num: str, title: str, x: float, y: float, right: str, rx: float) -> str:
-    return (t(x, y, f"§{num}", 13, C["amber"], 700, ls=1) + t(x + 48, y, title, 18, C["ink"], 700, ls=3)
-            + t(rx, y, right, 11, C["dim"], anchor="end", ls=1.5))
+# ---------------------------------------------------------------- pictures
+def data_uri(img: Image.Image, fmt: str = "WEBP", **opts) -> str:
+    buf = BytesIO()
+    img.save(buf, fmt, **opts)
+    return f"data:image/{fmt.lower()};base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def hline(x0: float, x1: float, y: float, dash: str | None = None, opacity: str = ".7") -> str:
-    d = f' stroke-dasharray="{dash}"' if dash else ""
-    return f'<path d="M{x0:g} {y:g}H{x1:g}" stroke="{C["line"]}" stroke-opacity="{opacity}"{d}/>'
+def picture(name: str, w: float, h: float, quality: int = 74) -> str:
+    """A cover-cropped still at twice its drawn size."""
+    img = Image.open(SRC / name).convert("RGB")
+    return data_uri(ImageOps.fit(img, (round(w * 2), round(h * 2)), Image.LANCZOS), quality=quality, method=6)
+
+
+def dot_portrait(w: int = 542, h: int = 471, step: int = 4, dot: float = 3.5, scale: int = 2) -> str:
+    """The hero card's dot-field portrait (PortraitParticles.tsx) frozen, at twice its pitch so the
+    grid still reads at README size."""
+    src = Image.open(SRC / "cutout.webp").convert("RGBA").crop((0, 100, 740, 743))
+    cols, rows = math.ceil(w / step), math.ceil(h / step)
+    px = src.resize((cols, rows), Image.LANCZOS).load()
+    out = Image.new("LA", (w * scale, h * scale), (0, 0))
+    draw = ImageDraw.Draw(out)
+    d = round(dot * scale)
+    for r in range(rows):
+        for c in range(cols):
+            red, green, blue, alpha = px[c, r]
+            if alpha < 128:
+                continue
+            lum = 0.299 * red + 0.587 * green + 0.114 * blue
+            v = min(255, max(0, (lum - 128) * 1.6 + 100))  # the site's steep print curve
+            v = round(round(v / 255 * 31) / 31 * 255)  # its 32 grey levels
+            x0, y0 = round((c * step + (step - dot) / 2) * scale), round((r * step + (step - dot) / 2) * scale)
+            draw.rectangle([x0, y0, x0 + d - 1, y0 + d - 1], fill=(v, 255))
+    return data_uri(out, lossless=True, method=6)
+
+
+# ---------------------------------------------------------------- svg
+class Svg:
+    def __init__(self, w: float, h: float, label: str, view: str | None = None):
+        self.w, self.h, self.label = w, h, label
+        self.view = view or f"0 0 {w:g} {h:g}"
+        self.parts: list[str] = []
+        self.css: list[str] = []
+        self.used: dict[str, set[str]] = {}
+
+    def add(self, *xml: str) -> None:
+        self.parts.extend(xml)
+
+    def text(self, x: float, y: float, s: str, key: str, size: float, fill: str, *, anchor: str = "start",
+             ls: float = 0.0, maxw: float | None = None, attrs: str = "", cls: str = "") -> float:
+        w = width(key, s, size, ls)
+        if maxw is not None:
+            assert w <= maxw, f"text overflows ({w:.0f} > {maxw:.0f}): {s!r}"
+        self.used.setdefault(key, set()).update(s)
+        a = f' text-anchor="{anchor}"' if anchor != "start" else ""
+        spacing = f' letter-spacing="{ls:g}"' if ls else ""
+        classes = f"{key} {cls}".strip()
+        self.add(f'<text x="{x:g}" y="{y:g}" class="{classes}" font-size="{size:g}" fill="{fill}"{a}{spacing}{attrs}>'
+                 f'{escape(s)}</text>')
+        return w
+
+    def render(self) -> str:
+        faces = "".join(font_face(k, chars) for k, chars in sorted(self.used.items()))
+        classes = "".join(f".{k}{{font-family:'ma-{k}'}}" for k in sorted(self.used))
+        css = "text{font-kerning:none;font-variant-ligatures:none;white-space:pre}" + classes + faces + "".join(self.css)
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w:g}" height="{self.h:g}" '
+                f'viewBox="{self.view}" role="img" aria-label={quoteattr(self.label)}>'
+                f'<title>{escape(self.label)}</title><style>{css}</style>{"".join(self.parts)}</svg>\n')
+
+
+def arrow(x: float, y: float, s: float, color: str, sw: float = 1.6) -> str:
+    """↗ drawn as a path, since the fonts' latin subsets have no arrows."""
+    return (f'<path d="M{x:g} {y + s:g}L{x + s:g} {y:g}M{x + s * .3:g} {y:g}H{x + s:g}V{y + s * .7:g}" fill="none" '
+            f'stroke="{color}" stroke-width="{sw:g}" stroke-linecap="square"/>')
+
+
+def pill(s: Svg, x: float, y: float, label: str, key: str, size: float, fg: str, bg: str, *,
+         h: float = 28, pad: float = 13, ls: float = 0.0, extra: float = 0.0, stroke: str = "") -> float:
+    """Rounded chip; returns its width. `extra` reserves room after the label (for an arrow)."""
+    w = width(key, label, size, ls) + 2 * pad + extra
+    border = f' stroke="{stroke}"' if stroke else ""
+    s.add(f'<rect x="{x:g}" y="{y:g}" width="{w:.1f}" height="{h:g}" rx="{h / 2:g}" fill="{bg}"{border}/>')
+    s.text(x + pad, y + h / 2 + size * .36, label, key, size, fg, ls=ls)
+    return w
+
+
+PULSE = ("@keyframes pulse{50%{opacity:.25}}.pulse{animation:pulse 2.4s ease-in-out infinite}"
+         "@media (prefers-reduced-motion:reduce){.pulse{animation:none}}")
+
+
+def tile(x: float, y: float, size: float, tile_fill: str, m_fill: str) -> str:
+    """The logo: the hero card as a -5deg tile with the M cut out (the portfolio's app/icon.svg)."""
+    k = size / 256
+    return (f'<g transform="translate({x:g} {y:g}) scale({k:g}) rotate(-5 128 128)">'
+            f'<path d="M22 22h212v212H22z" fill="{tile_fill}"/>'
+            f'<path transform="translate(128 128) scale(0.74) translate(-128 -128)" fill="{m_fill}" '
+            'd="M24 204V52h72l32 88 32-88h72v152h-48v-86l-32 86h-48l-32-86v86z"/></g>')
 
 
 # ---------------------------------------------------------------- panels
-HEADER_CSS = (".tp{stroke-dasharray:1;stroke-dashoffset:1;animation:draw 7s cubic-bezier(.65,0,.35,1) infinite}"
-              "@keyframes draw{0%{stroke-dashoffset:1}55%,80%{stroke-dashoffset:0}100%{stroke-dashoffset:-1}}"
-              ".dot{animation:pulse 2.4s ease-in-out infinite}@keyframes pulse{50%{opacity:.3}}"
-              "@media (prefers-reduced-motion:reduce){.tp{animation:none;stroke-dashoffset:0}.dot{animation:none}}")
-
-
-def header_zones(W: int, H: int, M: int, cols: int = 6, rows: int = 4) -> str:
-    out = ""
-    for i in range(cols):
-        cx = M + (W - 2 * M) * (i + .5) / cols
-        out += t(cx, 27, str(i + 1), 10, C["dim"], anchor="middle") + t(cx, H - 15, str(i + 1), 10, C["dim"], anchor="middle")
-        if i:
-            x = M + (W - 2 * M) * i / cols
-            out += f'<path d="M{x:.1f} 16V{M}M{x:.1f} {H - M}V{H - 16}" stroke="{C["line"]}"/>'
-    for i in range(rows):
-        cy = M + (H - 2 * M) * (i + .5) / rows + 4
-        out += t(22, cy, "ABCD"[i], 10, C["dim"], anchor="middle") + t(W - 22, cy, "ABCD"[i], 10, C["dim"], anchor="middle")
-        if i:
-            y = M + (H - 2 * M) * i / rows
-            out += f'<path d="M16 {y:.1f}H{M}M{W - M} {y:.1f}H{W - 16}" stroke="{C["line"]}"/>'
-    return out
-
-
-def header_drawing() -> str:
-    part = ("M706 70H767A28 28 0 0 0 823 70H884A16 16 0 0 1 900 86V204A16 16 0 0 1 884 220"
-            "H706A16 16 0 0 1 690 204V86A16 16 0 0 1 706 70Z")
-    # offset outward by the tool radius (10): corners grow to R26, the R28 notch shrinks to R18
-    # and meets the offset edge at x = 795 ± sqrt(18² - 10²)
-    path = ("M706 60H780.03A18 18 0 1 0 809.97 60H884A26 26 0 0 1 910 86V204A26 26 0 0 1 884 230"
-            "H706A26 26 0 0 1 680 204V86A26 26 0 0 1 706 60Z")
-    a, s, ink, dim = C["amber"], C["soft"], C["ink"], C["dim"]
-    out = f'<path d="{part}" fill="{C["grid2"]}" fill-opacity=".55" stroke="{ink}" stroke-width="1.6"/>'
-    for cx in (740, 850):
-        out += (f'<circle cx="{cx}" cy="165" r="12" fill="{C["bg"]}" stroke="{ink}" stroke-width="1.4"/>'
-                f'<path d="M{cx - 22} 165H{cx + 22}M{cx} 143V187" stroke="{dim}" stroke-dasharray="10 3 2 3"/>')
-    out += f'<path d="{path}" fill="none" stroke="{a}" stroke-opacity=".28" stroke-dasharray="4 5"/>'
-    out += f'<path class="tp" pathLength="1" d="{path}" fill="none" stroke="{a}" stroke-width="2"/>'
-    out += t(795, 116, "R28", 10, s, anchor="middle")
-    # tool, tangent to the left edge, with its callout
-    out += (f'<circle cx="680" cy="150" r="10" fill="{a}" fill-opacity=".15" stroke="{a}" stroke-width="1.5"/>'
-            f'<path d="M676 150h8M680 146v8" stroke="{a}"/>'
-            f'<path d="M673 143L650 118H545" fill="none" stroke="{a}" stroke-width="1"/>')
-    out += t(548, 111, "T1 · G42 · R10", 11, a, 700, ls=1, maxw=120)
-    # dimensions: 210 wide, 150 tall
-    out += (f'<path d="M690 234V274M900 234V274M914 70H950M914 220H950" stroke="{dim}"/>'
-            f'<path d="M690 268H900M944 70V220" stroke="{s}"/>'
-            f'<path d="M690 268l9-3.5v7zM900 268l-9-3.5v7zM944 70l-3.5 9h7zM944 220l-3.5-9h7z" fill="{s}"/>')
-    out += t(795, 261, "210", 11, s, anchor="middle") + t(937, 145, "150", 11, s, anchor="middle", rot=-90)
-    return out
-
-
-def header_title_block(W: int, M: int, ty: int = 308, th: int = 56) -> str:
-    out = f'<rect x="{M}" y="{ty}" width="{W - 2 * M}" height="{th}" fill="{C["bg"]}" stroke="{C["line"]}" stroke-width="1.5"/>'
-    cells = [("DRAWN BY", "M. AMRI", 130), ("INSTITUTION", "ENICARTHAGE", 170),
-             ("DISCIPLINE", "COMPUTER ENG.", 170), ("REV", REV, 100), ("STATUS", "OPEN TO PFE · FEB–JUN 2027", None)]
-    x = M
-    for label, value, w in cells:
-        w = w or W - M - x
-        status = label == "STATUS"
-        pad = 14 if status else 0
-        if x > M:
-            out += f'<path d="M{x} {ty}V{ty + th}" stroke="{C["line"]}"/>'
-        out += t(x + 16, ty + 19, label, 9, C["dim"], ls=2)
-        out += t(x + 16 + pad, ty + 42, value, 14, C["amber"] if status else C["ink"], 700, ls=.5, maxw=w - 32 - pad)
-        if status:
-            out += f'<circle class="dot" cx="{x + 20}" cy="{ty + 37}" r="4" fill="{C["green"]}"/>'
-        x += w
-    return out
-
-
 def header() -> tuple[str, str]:
-    W, H, M = 1000, 400, 36
-    body = (f'<rect width="{W}" height="{H}" rx="16" fill="{C["bg"]}"/>' + grid(M, M, W - 2 * M, H - 2 * M)
-            + f'<rect x="10" y="10" width="{W - 20}" height="{H - 20}" rx="10" fill="none" stroke="{C["grid2"]}"/>'
-            + header_zones(W, H, M)
-            + f'<rect x="{M}" y="{M}" width="{W - 2 * M}" height="{H - 2 * M}" fill="none" stroke="{C["line"]}" stroke-width="1.5"/>'
-            + header_drawing()
-            + t(64, 84, "DWG MA-2026 · PROFILE", 12, C["amber"], 700, ls=2)
-            + t(62, 152, "MAHMOUD AMRI", 60, C["ink"], 700, ls=1, maxw=470)
-            + f'<rect x="64" y="170" width="56" height="3" fill="{C["amber"]}"/>'
-            + t(64, 210, "Final-year computer engineering student", 18, C["soft"], maxw=470)
-            + t(64, 236, "AI agents · full-stack · infrastructure", 18, C["soft"], maxw=470)
-            + t(64, 280, "ENICARTHAGE · TUNIS, TN", 12, C["dim"], ls=2)
-            + header_title_block(W, M))
-    label = ("Mahmoud Amri, final-year computer engineering student at ENICarthage: AI agents, full-stack, "
-             "infrastructure. Open to a PFE internship, February to June 2027.")
-    return svg(W, H, label, body, HEADER_CSS), label
+    """The hero poster, drawn on the site's own 1440×900 stage, shown a little lower than the site
+    does so more of the surname reads."""
+    X0, Y0, W, H = 0, 110, 1440, 880
+    label = ("Mahmoud Amri, final-year computer engineering student at ENICarthage, building agents and "
+             "pipelines. Open to a PFE internship, February to June 2027.")
+    s = Svg(W, H, label, view=f"{X0} {Y0} {W} {H}")
+    s.css.append(PULSE)
+    card = "translate(753 500.3) rotate(-5) translate(-271 -267.7)"
+    s.add(f'<defs><clipPath id="frame"><rect x="{X0}" y="{Y0}" width="{W}" height="{H}" rx="28"/></clipPath>'
+          f'<clipPath id="card"><rect width="542" height="535.4" transform="{card}"/></clipPath>'
+          '<filter id="bulk"><feMorphology in="SourceGraphic" operator="dilate" radius="6"/></filter>'
+          '<filter id="ring"><feMorphology in="SourceGraphic" operator="dilate" radius="8" result="outer"/>'
+          '<feMorphology in="SourceGraphic" operator="dilate" radius="6" result="inner"/>'
+          '<feComposite in="outer" in2="inner" operator="out"/></filter></defs>'
+          f'<g clip-path="url(#frame)"><rect x="{X0}" y="{Y0}" width="{W}" height="{H}" fill="{C["grey"]}"/>')
 
+    def surname(fill: str, filt: str) -> None:
+        s.add('<g transform="translate(-85.5 560)">')
+        s.text(853, 490, "AMRI", "wide", 560, fill, anchor="middle", ls=-11.2,
+               attrs=f' textLength="1660" lengthAdjust="spacingAndGlyphs" transform="rotate(-6 853 296)" '
+                     f'filter="url(#{filt})"')
+        s.add("</g>")
 
-def card(i: int, p: dict) -> tuple[str, str]:
-    W, H = 480, 260
-    lines = wrap(p["desc"], 46)
-    assert len(lines) <= 3, f"{p['slug']}: description wraps to {len(lines)} lines, max 3"
-    body = panel(W, H)
-    body += t(30, 44, f"P-{i:02d}", 12, C["amber"], 700, ls=2)
-    body += t(92, 44, p["kicker"].upper(), 11, C["dim"], ls=1.5, maxw=270)
-    body += t(450, 44, "LIVE ↗" if p["live"] else "SOURCE ↗", 11, C["amber"], 700, "end", ls=1.5)
-    body += hline(30, 450, 58)
-    body += t(30, 100, p["title"], 28, C["ink"], 700, ls=.5, maxw=420)
-    body += t(30, 124, p["meta"], 12, C["soft"], maxw=420)
-    for n, line in enumerate(lines):
-        body += t(30, 158 + 22 * n, line, 14.5, C["soft"], maxw=420)
-    body += hline(30, 450, 216, dash="4 4")
-    body += t(30, 240, p["stack"].upper(), 11, C["amber"], ls=1, maxw=420)
-    label = f"{p['title']}: {p['kicker']}. {p['desc']} Stack: {p['stack']}."
-    return svg(W, H, label, body), label
+    surname(C["ink"], "bulk")
+    s.add(f'<g transform="{card}"><rect width="542" height="535.4" fill="{C["card"]}"/>'
+          f'<image x="0" y="64.5" width="542" height="471" href="{dot_portrait()}"/></g>')
+    s.add('<g clip-path="url(#card)">')  # the letters' outline, passing behind the card
+    surname(C["outline"], "ring")
+    s.add("</g>")
 
-
-def section(num: str, title: str, right: str) -> tuple[str, str]:
-    W, H = 1000, 64
-    x0 = 28 + 48 + len(title) * (CHAR_W * 18 + 3) + 14
-    x1 = W - 28 - len(right) * (CHAR_W * 11 + 1.5) - 14
-    body = (f'<rect width="{W}" height="{H}" rx="12" fill="{C["bg"]}"/>' + heading(num, title, 28, 38, right, W - 28)
-            + hline(x0, x1, 33, dash="2 5", opacity="1"))
-    label = f"Section {num}: {title.title()}"
-    return svg(W, H, label, body), label
-
-
-def table(num: str, title: str, right: str, cols: list[tuple[int, str]], rows: list[tuple],
-          rh: int, draw_row: Callable[[int, int, tuple], str]) -> str:
-    """Shared frame for the revision and bill-of-materials panels."""
-    W, top = 1000, 108
-    H = top + rh * len(rows) + 36
-    body = panel(W, H) + heading(num, title, 36, 58, right, W - 36)
-    body += f'<rect x="36" y="80" width="{W - 72}" height="28" fill="{C["grid2"]}" fill-opacity=".6"/>'
-    for x, label in cols:
-        body += t(x + 14, 98, label, 10, C["dim"], ls=2)
-        if x > 36:
-            body += f'<path d="M{x} 80V{top + rh * len(rows)}" stroke="{C["line"]}" stroke-opacity=".7"/>'
-    for n, row in enumerate(rows):
-        y = top + rh * n
-        body += draw_row(n, y, row) + hline(36, W - 36, y + rh)
-    return svg(W, H, f"{title.title()}", body)
-
-
-def revisions() -> tuple[str, str]:
-    last = len(REVISIONS) - 1
-
-    def row(n: int, y: int, r: tuple) -> str:
-        rev, date, head, detail = r
-        hot = n == last
-        out = (f'<rect x="42" y="{y + 5}" width="916" height="52" rx="4" fill="{C["amber"]}" fill-opacity=".06" '
-               f'stroke="{C["amber"]}" stroke-dasharray="5 4"/>') if hot else ""
-        return (out + t(71, y + 38, rev, 16, C["amber"] if hot else C["ink"], 700, "middle")
-                + t(120, y + 37, date, 12, C["soft"], ls=1)
-                + t(244, y + 27, head, 15, C["amber"] if hot else C["ink"], 700, maxw=700)
-                + t(244, y + 49, detail, 13, C["soft"], maxw=700))
-
-    body = table("02", "REVISION HISTORY", "EXPERIENCE · EVENTS · CERTIFICATIONS",
-                 [(36, "REV"), (106, "DATE"), (226, "CHANGE")], REVISIONS, 62, row)
-    label = "Revision history. " + " ".join(f"{d.title()}: {h}. {x}" for _, d, h, x in REVISIONS)
-    return body, label
-
-
-def bom() -> tuple[str, str]:
-    def row(n: int, y: int, r: tuple) -> str:
-        group, parts = r
-        return (t(71, y + 28, f"{n + 1:02d}", 13, C["amber"], 700, "middle")
-                + t(122, y + 28, group, 12, C["ink"], 700, ls=1.5, maxw=140)
-                + t(292, y + 28, parts, 14, C["soft"], maxw=656))
-
-    body = table("03", "BILL OF MATERIALS", "WHAT I BUILD WITH",
-                 [(36, "ITEM"), (106, "GROUP"), (276, "PARTS")], BOM, 44, row)
-    label = "Bill of materials (stack). " + " ".join(f"{g.title()}: {p}." for g, p in BOM)
-    return body, label
+    # top bar
+    s.add(tile(56, 124, 72, C["ink"], C["grey"]))
+    s.text(720, 175, "MAHMOUD AMRI", "wide", 42, C["ink"], anchor="middle")
+    s.text(1384, 172, "mahmoudamri.me", "medium", 26, C["ink"], anchor="end")
+    # left: who
+    for n, line in enumerate(["Final-year computer", "engineering student,", "ENICarthage · Tunis"]):
+        s.text(60, 300 + 32 * n, line, "medium", 25, C["ink"], maxw=300)
+    # caption against the card's left edge, as on the site
+    for n, line in enumerate(["SCROLL TO", "SEE WHAT I", "BUILD"]):
+        s.text(318, 468 + 27 * n, line, "heavy", 31, C["ink"], ls=-0.3)
+    s.text(1064, 262, "AGENTS · PIPELINES", "bold", 19, C["ink"], ls=1.5, attrs=' transform="rotate(90 1064 262)"')
+    # right: status
+    pw = width("semi", "OPEN TO PFE", 15, 1.6) + 26 + 22
+    px = 1384 - pw
+    s.add(f'<rect x="{px:g}" y="270" width="{pw:g}" height="40" rx="20" fill="{C["ink"]}"/>'
+          f'<circle class="pulse" cx="{px + 22:g}" cy="290" r="5" fill="{C["grey"]}"/>')
+    s.text(px + 35, 295.5, "OPEN TO PFE", "semi", 15, C["white"], ls=1.6)
+    for n, line in enumerate(["Feb – Jun 2027", "4–6 months", "On-site or remote"]):
+        s.text(1384, 348 + 30 * n, line, "medium", 23, C["ink"], anchor="end", maxw=280)
+    s.add("</g>")
+    return s.render(), label
 
 
 def contact(label: str, value: str) -> str:
     W, H = 310, 64
-    body = (f'<rect width="{W}" height="{H}" rx="12" fill="{C["bg"]}"/>'
-            f'<rect x="6" y="6" width="{W - 12}" height="{H - 12}" rx="8" fill="none" stroke="{C["line"]}" stroke-opacity=".7"/>'
-            + t(22, 28, label, 10, C["dim"], ls=2) + t(22, 48, value, 14, C["ink"], 700, maxw=W - 66)
-            + t(W - 22, 46, "↗", 16, C["amber"], 700, "end"))
-    return svg(W, H, f"{label.title()}: {value}", body)
+    s = Svg(W, H, f"{label}: {value}")
+    s.add(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="31.5" fill="{C["ink"]}"{EDGE}/>')
+    s.text(28, 27, label.upper(), "semi", 10, "#9a9a96", ls=2)
+    s.text(28, 47, value, "semi", 15, C["white"], maxw=W - 28 - 64)
+    s.add(f'<circle cx="{W - 34}" cy="32" r="20" fill="{C["grey"]}"/>' + arrow(W - 40, 26, 12, C["ink"], 1.8))
+    return s.render()
+
+
+def manifesto() -> tuple[str, str]:
+    W, PAD, SIZE, LS = 1000, 48, 54, -0.032 * 54
+    LH, TOP = SIZE * 1.08, 150
+    TW, TH = SIZE * 1.83, SIZE * 1.04  # picture size, as .about-thumb-wrap
+    indents = {0: 0, 1: 56, 2: 120}
+    words = (p if isinstance(p, str) else p[1] for _, parts in MANIFESTO for p in parts
+             if not (isinstance(p, tuple) and p[0] == "img"))
+    label = "About: " + " ".join(" ".join(words).split())
+    H = round(TOP + LH * (len(MANIFESTO) - 1) + 64)
+    s = Svg(W, H, label)
+    s.add(f'<rect width="{W}" height="{H}" rx="22" fill="{C["paper"]}"/>')
+    lw = s.text(PAD, 66, "ABOUT", "medium", 12, C["ink"], ls=1.3)
+    s.add(f'<path d="M{PAD + lw + 22:g} 62H{W - PAD - 40}" stroke="{C["muted"]}"/>')
+    s.text(W - PAD, 66, "(01)", "medium", 12, C["ink"], anchor="end", ls=1.3)
+
+    for n, (indent, parts) in enumerate(MANIFESTO):
+        y = TOP + LH * n
+        pieces = []  # (kind, value, width)
+        for p in parts:
+            if isinstance(p, tuple) and p[0] == "img":
+                pieces.append(("img", p[1], SIZE * .14 + TW + SIZE * .18))
+            else:
+                key, txt = ("semi", p[1]) if isinstance(p, tuple) else ("light", p)
+                pieces.append((key, txt.upper(), width(key, txt.upper(), SIZE, LS)))
+        total = sum(w for *_, w in pieces)
+        x = W - PAD - total if indent == "right" else PAD + indents[indent]
+        assert x >= PAD and x + total <= W - PAD + 1, f"manifesto line {n} overflows: {total:.0f}"
+        for kind, value, w in pieces:
+            if kind == "img":
+                ty = y - SIZE * .36 - TH / 2  # vertical-align: middle against the caps
+                s.add(f'<image x="{x + SIZE * .14:.1f}" y="{ty:.1f}" width="{TW:.1f}" height="{TH:.1f}" '
+                      f'preserveAspectRatio="xMidYMid slice" href="{picture(value, TW, TH, 70)}"/>')
+            else:
+                s.text(x, y, value, kind, SIZE, C["ink"], ls=LS)
+            x += w
+    return s.render(), label
+
+
+def section(title: str, lines: list[str], dark: bool) -> tuple[str, str]:
+    W, H = 1000, 132
+    bg, fg, dim = (C["black"], C["white"], "#8c8c88") if dark else (C["paper"], C["ink"], C["soft"])
+    s = Svg(W, H, f"Section: {title.title()}")
+    s.add(f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="21.5" fill="{bg}"{EDGE if dark else ""}/>')
+    tw = s.text(40, 108, title, "anton", 96, fg, ls=-1)
+    for n, line in enumerate(lines):
+        s.text(W - 40, 92 + 18 * n - 18 * (len(lines) - 1), line, "semi", 11.5, dim, anchor="end", ls=1.6)
+    lx = W - 40 - max(width("semi", ln, 11.5, 1.6) for ln in lines) - 28
+    assert lx > 40 + tw + 28, f"section {title}: label runs into the title"
+    s.add(f'<path d="M{40 + tw + 28:g} 104H{lx:g}" stroke="{dim}" stroke-opacity=".6"/>')
+    return s.render(), f"Section: {title.title()}"
+
+
+def card(i: int, p: dict) -> tuple[str, str]:
+    W, IH, PAD = 480, 270, 28
+    lines = wrap(p["desc"], "body", 14.5, W - 2 * PAD)
+    assert len(lines) <= 3, f"{p['slug']}: description wraps to {len(lines)} lines, max 3"
+    H = 520
+    label = f"{p['title']}: {p['kicker']}. {p['desc']} Stack: {', '.join(p['stack'])}."
+    s = Svg(W, H, label)
+    s.add(f'<defs><clipPath id="c"><rect width="{W}" height="{H}" rx="22"/></clipPath>'
+          '<linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset=".45" stop-color="#0a0a0a" stop-opacity="0"/>'
+          '<stop offset="1" stop-color="#0a0a0a"/></linearGradient></defs>'
+          f'<g clip-path="url(#c)"><rect width="{W}" height="{H}" fill="{C["black"]}"/>'
+          f'<image width="{W}" height="{IH}" preserveAspectRatio="xMidYMid slice" href="{picture(p["slug"] + ".webp", W, IH)}"/>'
+          f'<rect width="{W}" height="{IH}" fill="url(#fade)"/></g>'
+          f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="21.5" fill="none"{EDGE}/>')
+    # link chip over the still, as the reel's
+    tag = "LIVE" if p["live"] else "SOURCE"
+    tw = width("semi", tag, 11, 1.5) + 26 + 18
+    s.add(f'<rect x="{W - 20 - tw:g}" y="20" width="{tw:g}" height="30" rx="15" fill="#0f0f0f" fill-opacity=".78"/>')
+    s.text(W - 20 - tw + 13, 39, tag, "semi", 11, C["white"], ls=1.5)
+    s.add(arrow(W - 20 - 13 - 9, 30.5, 9, C["white"], 1.4))
+
+    s.text(PAD, 302, f"{i:02d} — {p['kicker'].upper()}", "medium", 11.5, "#a3a3a0", ls=1.6, maxw=W - 2 * PAD)
+    s.text(PAD, 340, p["title"].upper(), "title", 30, C["white"], ls=-0.6, maxw=W - 2 * PAD)
+    s.text(PAD, 365, p["meta"], "body", 12.5, "#8c8c88", maxw=W - 2 * PAD)
+    for n, line in enumerate(lines):
+        s.text(PAD, 400 + 22 * n, line, "body", 14.5, "#d6d6d3")
+    x = PAD
+    for item in p["stack"]:
+        x += pill(s, x, 466, item.upper(), "medium", 10.5, C["white"], "#262626", h=28, pad=12, ls=1.2) + 8
+    assert x - 8 <= W - PAD, f"{p['slug']}: stack chips overflow"
+    return s.render(), label
+
+
+def experience() -> tuple[str, str]:
+    W, PAD, TOP, RH = 1000, 40, 140, 82
+    H = TOP + RH * len(EXPERIENCE) + 30
+    label = "Experience. " + " ".join(f"{d.title()}: {h}. {x}" for d, h, x in EXPERIENCE)
+    s = Svg(W, H, label)
+    s.css.append(PULSE)
+    s.add(f'<rect width="{W}" height="{H}" rx="22" fill="{C["paper"]}"/>')
+    s.text(PAD, 104, "EXPERIENCE", "anton", 80, C["ink"], ls=-0.8)
+    s.text(W - PAD, 100, "2025 — 2027 · WHERE I'VE SHIPPED", "semi", 11.5, C["soft"], anchor="end", ls=1.6)
+    s.add(f'<path d="M{PAD} {TOP - 10}H{W - PAD}" stroke="{C["ink"]}"/>')
+    last = len(EXPERIENCE) - 1
+    for n, (date, head, detail) in enumerate(EXPERIENCE):
+        y = TOP - 10 + RH * n
+        hot = n == last
+        if hot:
+            s.add(f'<rect x="{PAD - 16}" y="{y + 10}" width="{W - 2 * PAD + 32}" height="{RH - 6}" rx="18" fill="{C["ink"]}"/>')
+        fg, dim = (C["white"], "#a3a3a0") if hot else (C["ink"], C["ink2"])
+        s.text(PAD, y + 42, date, "semi", 12.5, fg, ls=1.6)
+        s.text(200, y + 40, head.upper(), "title", 19, fg, ls=-0.2, maxw=(560 if hot else W - PAD - 200))
+        s.text(200, y + 64, detail, "body", 14.5, dim, maxw=W - PAD - 200)
+        if hot:
+            ow = width("semi", "OPEN", 11, 1.5) + 26 + 18
+            ox = W - PAD - ow
+            s.add(f'<rect x="{ox:g}" y="{y + 30}" width="{ow:g}" height="30" rx="15" fill="{C["grey"]}"/>'
+                  f'<circle class="pulse" cx="{ox + 18:g}" cy="{y + 45}" r="4" fill="{C["ink"]}"/>')
+            s.text(ox + 30, y + 49, "OPEN", "semi", 11, C["ink"], ls=1.5)
+        else:
+            s.add(f'<path d="M{PAD} {y + RH}H{W - PAD}" stroke="{C["rule"]}"/>')
+    return s.render(), label
+
+
+def stack() -> tuple[str, str]:
+    W, PAD, TOP, X1, PH, GAP = 1000, 40, 150, 200, 30, 8
+    rows: list[tuple[str, list[list[str]]]] = []
+    for group, parts in STACK:
+        lines, x = [[]], X1
+        for item in parts.split(" · "):
+            w = width("medium", item, 13.5) + 28
+            if x + w > W - PAD:
+                lines.append([])
+                x = X1
+            lines[-1].append(item)
+            x += w + GAP
+        rows.append((group, lines))
+    heights = [len(lines) * (PH + GAP) - GAP + 24 for _, lines in rows]
+    H = TOP + sum(heights) + 26
+    label = "Stack. " + " ".join(f"{g}: {p}." for g, p in STACK)
+    s = Svg(W, H, label)
+    s.add(f'<rect width="{W}" height="{H}" rx="22" fill="{C["paper2"]}"/>')
+    s.text(PAD, 104, "STACK", "anton", 80, C["ink"], ls=-0.8)
+    s.text(W - PAD, 100, "WHAT I BUILD WITH", "semi", 11.5, C["soft"], anchor="end", ls=1.6)
+    s.add(f'<path d="M{PAD} {TOP - 18}H{W - PAD}" stroke="{C["ink"]}"/>')
+    y = TOP - 6
+    for (group, lines), rh in zip(rows, heights):
+        s.text(PAD, y + 25, group.upper(), "semi", 11.5, C["soft"], ls=1.6)
+        for n, line in enumerate(lines):
+            x = X1
+            for item in line:
+                x += pill(s, x, y + 6 + n * (PH + GAP), item, "medium", 13.5, C["ink"], C["white"], h=PH, pad=14) + GAP
+        y += rh
+        s.add(f'<path d="M{PAD} {y - 6}H{W - PAD}" stroke="{C["rule"]}"/>')
+    return s.render(), label
 
 
 def footer() -> str:
-    W, H = 1000, 56
-    body = (f'<rect width="{W}" height="{H}" rx="12" fill="{C["bg"]}"/>'
-            + t(28, 34, "END OF SHEET", 11, C["dim"], ls=3)
-            + t(W / 2, 34, "DRAWN IN SVG · python assets/build.py", 11, C["dim"], anchor="middle", ls=1)
-            + t(W - 28, 34, f"REV {REV} · MAHMOUDAMRI.ME", 11, C["amber"], 700, "end", ls=2))
-    return svg(W, H, "End of sheet", body)
+    W, H, PAD = 1000, 360, 44
+    s = Svg(W, H, "Applied AI and full-stack systems, built to last past the demo. Mahmoud Amri, Tunis.")
+    word = "MAHMOUD"
+    size = (W - 2 * PAD) / (width("heavy", word, 1) - 0.045 * len(word))  # fit the card, as .footer-word
+    ls = -0.045 * size
+    s.css.append("@keyframes rise{from{transform:translateY(105%);opacity:0}to{transform:none;opacity:1}}"
+                 ".ch{transform-box:fill-box;animation:rise .85s cubic-bezier(.22,1,.36,1) both}"
+                 + "".join(f".ch{n}{{animation-delay:{.3 + .055 * n:.3f}s}}" for n in range(len(word)))
+                 + "@media (prefers-reduced-motion:reduce){.ch{animation:none}}")
+    s.add(f'<defs><clipPath id="c"><path d="M0 34A34 34 0 0 1 34 0H{W - 34}A34 34 0 0 1 {W} 34V{H}H0Z"/></clipPath></defs>'
+          f'<g clip-path="url(#c)"><rect width="{W}" height="{H}" fill="{C["paper2"]}"/>')
+    for n, line in enumerate(SIGNOFF):
+        s.text(PAD, 84 + 38 * n, line, "serif", 34, C["ink"], ls=-0.68, maxw=560)
+    pw = width("body", "mahmoudamri.me", 20, -0.4) + 2 * 26 + 22
+    s.add(f'<rect x="{W - PAD - pw:g}" y="52" width="{pw:g}" height="52" rx="26" fill="none" stroke="{C["ink"]}"/>')
+    s.text(W - PAD - pw + 26, 85, "mahmoudamri.me", "body", 20, C["ink"], ls=-0.4)
+    s.add(arrow(W - PAD - 26 - 12, 72, 12, C["ink"], 1.6))
+    s.text(PAD, 172, "© 2026 Mahmoud Amri · Tunis, Tunisia", "body", 12.5, C["soft"])
+    s.text(W - PAD, 172, "Drawn in SVG · python assets/build.py", "body", 12.5, C["soft"], anchor="end")
+    x = PAD
+    for n, ch in enumerate(word):
+        s.text(x, H + size * .06, ch, "heavy", size, C["ink"], cls=f"ch ch{n}")
+        x += width("heavy", ch, size) + ls
+    s.add("</g>")
+    return s.render()
 
 
 # ---------------------------------------------------------------- readme
-def img(src: str, width: str, alt: str, href: str | None = None) -> str:
-    tag = f'<img src="{src}" width="{width}" alt={quoteattr(alt)}/>'
+def img(src: str, width_: str, alt: str, href: str | None = None) -> str:
+    tag = f'<img src="{src}" width="{width_}" alt={quoteattr(alt)}/>'
     return f'<a href="{href}">{tag}</a>' if href else tag
 
 
 def readme(alts: dict[str, str]) -> str:
-    contacts = "\n".join(img(f"assets/contact-{slug}.svg", "32%", f"{label.title()}: {value}", url)
+    contacts = "\n".join(img(f"assets/contact-{slug}.svg", "32%", f"{label}: {value}", url)
                          for slug, label, value, url in CONTACTS)
     rows = []
     for i in range(0, len(PROJECTS), 2):
@@ -365,14 +560,16 @@ def readme(alts: dict[str, str]) -> str:
     rows_md = "\n\n".join(rows)
     return f"""<!-- Generated by assets/build.py. Edit the data there, then run: python assets/build.py -->
 <p align="center">
-{img("assets/header.svg", "100%", alts["header"])}
+{img("assets/header.svg", "100%", alts["header"], SITE)}
 </p>
 
 <p align="center">
 {contacts}
 </p>
 
-<p align="center"><i>I build things that have to work for someone other than me:<br/>AI agents with guardrails, platforms in production, and the infrastructure under them.</i></p>
+<p align="center">
+{img("assets/about.svg", "100%", alts["about"])}
+</p>
 
 <p align="center">
 {img("assets/section-work.svg", "100%", alts["section-work"])}
@@ -380,16 +577,16 @@ def readme(alts: dict[str, str]) -> str:
 
 {rows_md}
 
-<p align="center"><sub>MORE PARTS → {more}</sub></p>
+<p align="center"><sub>MORE WORK → {more}</sub></p>
 
 <p align="center">
-{img("assets/revisions.svg", "100%", alts["revisions"])}
+{img("assets/experience.svg", "100%", alts["experience"])}
 </p>
 
 <p align="center"><sub>VERIFY CERTIFICATES → {certs}</sub></p>
 
 <p align="center">
-{img("assets/bom.svg", "100%", alts["bom"])}
+{img("assets/stack.svg", "100%", alts["stack"])}
 </p>
 
 <p align="center">
@@ -398,13 +595,13 @@ def readme(alts: dict[str, str]) -> str:
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="{RAW}/snake-blueprint-dark.svg"/>
-  <img src="{RAW}/snake-blueprint-light.svg" width="100%" alt="Contribution graph being eaten by a snake"/>
+  <source media="(prefers-color-scheme: dark)" srcset="{RAW}/snake-poster-dark.svg"/>
+  <img src="{RAW}/snake-poster-light.svg" width="100%" alt="Contribution graph being eaten by a snake"/>
 </picture>
 </p>
 
 <p align="center">
-{img("assets/footer.svg", "100%", "End of sheet")}
+{img("assets/footer.svg", "100%", "Applied AI and full-stack systems, built to last past the demo.", SITE)}
 </p>
 """
 
@@ -412,21 +609,29 @@ def readme(alts: dict[str, str]) -> str:
 def main() -> None:
     files, alts = {}, {}
     files["header"], alts["header"] = header()
+    files["about"], alts["about"] = manifesto()
+    files["section-work"], alts["section-work"] = section(
+        "WORK", [f"SELECTED · {len(PROJECTS):02d} PROJECTS", "CLICK A CARD TO OPEN IT"], dark=True)
     for i, p in enumerate(PROJECTS, 1):
         files[f"card-{p['slug']}"], alts[p["slug"]] = card(i, p)
-    files["section-work"], alts["section-work"] = section("01", "SELECTED WORK", f"{len(PROJECTS):02d} PARTS · CLICK TO OPEN")
-    files["section-activity"], alts["section-activity"] = section("04", "COMMIT ACTIVITY", "LAST 12 MONTHS · REDRAWN DAILY")
-    files["revisions"], alts["revisions"] = revisions()
-    files["bom"], alts["bom"] = bom()
+    files["experience"], alts["experience"] = experience()
+    files["stack"], alts["stack"] = stack()
+    files["section-activity"], alts["section-activity"] = section(
+        "ACTIVITY", ["COMMITS · LAST 12 MONTHS", "REDRAWN DAILY"], dark=False)
     for slug, label, value, _ in CONTACTS:
         files[f"contact-{slug}"] = contact(label, value)
     files["footer"] = footer()
 
+    keep = {f"{name}.svg" for name in files}
+    for old in ASSETS.glob("*.svg"):  # panels from an earlier layout
+        if old.name not in keep:
+            old.unlink()
     for name, content in files.items():
         ET.fromstring(content)  # fails loudly on malformed SVG
         (ASSETS / f"{name}.svg").write_text(content, encoding="utf-8", newline="\n")
     (ROOT / "README.md").write_text(readme(alts), encoding="utf-8", newline="\n")
-    print(f"wrote {len(files)} SVGs + README.md")
+    total = sum(len(c) for c in files.values())
+    print(f"wrote {len(files)} SVGs ({total / 1024:.0f} KB) + README.md")
 
 
 if __name__ == "__main__":
